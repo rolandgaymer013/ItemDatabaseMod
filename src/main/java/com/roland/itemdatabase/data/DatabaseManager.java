@@ -812,6 +812,52 @@ public class DatabaseManager {
     }
 
     /**
+     * Resolves an item from a crate broadcast by matching both the normalized item name
+     * and the parent crate name, falling back to a global clean-name lookup.
+     */
+    public static ItemEntry findItemFromBroadcast(String rawItemName, String rawCrateName) {
+        if (rawItemName == null || rawItemName.isBlank()) return null;
+
+        String targetItemNorm = rawItemName.replaceAll("(?i)[&§][0-9a-fk-or]|[^a-zA-Z0-9]", "").toLowerCase().trim();
+        String targetCrateNorm = (rawCrateName != null)
+                ? rawCrateName.replaceAll("(?i)[&§][0-9a-fk-or]|[^a-zA-Z0-9]", "").toLowerCase().trim()
+                : "";
+
+        if (targetItemNorm.isEmpty()) return null;
+
+        // 1. Prefer an exact item + crate match so re-released items open the right crate
+        if (!targetCrateNorm.isEmpty()) {
+            for (CrateEntry crate : CRATES.values()) {
+                String crateNorm = crate.name().replaceAll("(?i)[&§][0-9a-fk-or]|[^a-zA-Z0-9]", "").toLowerCase().trim();
+                if (crateNorm.equals(targetCrateNorm) || crateNorm.endsWith(targetCrateNorm) || crateNorm.contains(targetCrateNorm)) {
+                    for (ItemEntry item : crate.items()) {
+                        String itemNorm = item.getCleanName().replaceAll("[^a-zA-Z0-9]", "").toLowerCase().trim();
+                        if (itemNorm.equals(targetItemNorm)) {
+                            return item;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: exact normalized match across all Crate items, then Misc items
+        for (ItemEntry item : CRATE_ITEMS.values()) {
+            String itemNorm = item.getCleanName().replaceAll("[^a-zA-Z0-9]", "").toLowerCase().trim();
+            if (itemNorm.equals(targetItemNorm)) {
+                return item;
+            }
+        }
+        for (ItemEntry item : MISC_ITEMS.values()) {
+            String itemNorm = item.getCleanName().replaceAll("[^a-zA-Z0-9]", "").toLowerCase().trim();
+            if (itemNorm.equals(targetItemNorm)) {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Resolves the parent Armor Set for an ItemEntry by direct ID or clean item name.
      */
     public static AdminApiClient.SetRow findSetForItem(ItemEntry item) {

@@ -103,6 +103,13 @@ public class ItemDatabaseCommand {
                                 )
                         )
 
+                        // Direct ID lookup used by clickable chat broadcasts: /idb id <id>
+                        .then(literal("id")
+                                .then(argument("itemId", IntegerArgumentType.integer(1))
+                                        .executes(c -> openDatabaseById(IntegerArgumentType.getInteger(c, "itemId")))
+                                )
+                        )
+
                         // Item search autocomplete for everyone: /idb <item name>
                         .then(argument("item", StringArgumentType.greedyString())
                                 .suggests(ItemDatabaseCommand::getItemSuggestions)
@@ -257,6 +264,26 @@ public class ItemDatabaseCommand {
             client.setScreen(new ItemDatabaseScreen(targetItem));
         });
 
+        return 1;
+    }
+
+    /**
+     * Opens the item database screen directly to a specific numeric database ID.
+     */
+    private static int openDatabaseById(int itemId) {
+        Minecraft client = Minecraft.getInstance();
+        client.execute(() -> {
+            ItemEntry targetItem = DatabaseManager.findItemById(itemId);
+            if (targetItem == null) {
+                if (client.player != null) {
+                    client.player.sendSystemMessage(
+                            Component.literal("§c[ItemDatabase] Item ID §e#" + itemId + "§c not found in cache.")
+                    );
+                }
+                return;
+            }
+            client.setScreen(new ItemDatabaseScreen(targetItem));
+        });
         return 1;
     }
 
