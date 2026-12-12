@@ -10,10 +10,12 @@ import net.minecraft.resources.Identifier;
 
 public class WishlistToast implements Toast {
     private static final Identifier BACKGROUND_SPRITE = Identifier.fromNamespaceAndPath("minecraft", "toast/advancement");
+    private static final long DISPLAY_DURATION_MS = 5000L;
 
     private final String playerName;
     private final String itemName;
     private final String crateOrSource;
+    private Visibility wantedVisibility = Visibility.SHOW;
 
     public WishlistToast(String playerName, String itemName, String crateOrSource) {
         this.playerName = playerName;
@@ -23,11 +25,13 @@ public class WishlistToast implements Toast {
 
     @Override
     public Visibility getWantedVisibility() {
-        return Visibility.SHOW;
+        return this.wantedVisibility;
     }
 
     @Override
     public void update(ToastManager manager, long time) {
+        double duration = DISPLAY_DURATION_MS * manager.getNotificationDisplayTimeMultiplier();
+        this.wantedVisibility = (time >= duration) ? Visibility.HIDE : Visibility.SHOW;
     }
 
     @Override

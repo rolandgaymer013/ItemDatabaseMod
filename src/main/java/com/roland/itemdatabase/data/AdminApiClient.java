@@ -262,7 +262,8 @@ public class AdminApiClient {
             );
         }
 
-        String url = config.getCleanApiUrl() + "/api/v1/admin/item/" + itemId;
+        String typeParam = payload.has("GroupID") ? "misc" : "crate";
+        String url = config.getCleanApiUrl() + "/api/v1/admin/item/" + itemId + "?type=" + typeParam;
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))

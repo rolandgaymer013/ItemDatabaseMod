@@ -38,19 +38,12 @@ import java.io.FileInputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Administrative GUI screen providing tools to upload new items or modify existing database records.
- * <p>
- * Supports both Crate items and Miscellaneous items with features including:
- * <ul>
- *   <li>Visual real-time rendering preview for item textures, animated GIFs, or held stacks.</li>
- *   <li>Direct multi-line lore editor dialog preserving Minecraft text formatting codes.</li>
- *   <li>Hierarchical 7-slot tag classification picker with real-time text search.</li>
- *   <li>Operating-system native file browser integration via {@link TinyFileDialogs}.</li>
- *   <li>Sequential REST API submission committing metadata before uploading binary icons.</li>
- * </ul>
  */
 public class AdminUploadScreen extends Screen {
 
@@ -68,6 +61,16 @@ public class AdminUploadScreen extends Screen {
     private int selectedGroupIndex = 0;
 
     private Button categorySelectButton;
+
+    // Collapsible Category Tree Picker Modal (Crates & Misc Groups)
+    private boolean isCategoryPickerOpen = false;
+    private EditBox categoryFilterBox;
+    private int categoryPickerScroll = 0;
+    private int categoryPickerMaxScroll = 0;
+    private final Set<String> expandedTreeSections = new HashSet<>(List.of("Seasonal", "Side", "Misc", "Unsorted", "Voucher", "Event", "Furniture"));
+
+    private record TreeRow(boolean isHeader, String sectionKey, String label, int targetId, int itemCount) {}
+    private final List<TreeRow> visibleTreeRows = new ArrayList<>();
 
     // Classification tag buttons and modal state (Crate mode only)
     private final Button[] tagButtons = new Button[7];
@@ -114,32 +117,20 @@ public class AdminUploadScreen extends Screen {
         }
     }
 
-    /**
-     * Constructs the upload screen with a pre-configured item draft.
-     */
     public AdminUploadScreen(AdminPayloadBuilder.DraftItem draft, Screen parentScreen) {
         super(Component.literal("Add Item"));
         this.draft = draft != null ? draft : createEmptyDraft();
         this.parentScreen = parentScreen;
     }
 
-    /**
-     * Constructs the upload screen by converting an existing database {@link ItemEntry}.
-     */
     public AdminUploadScreen(ItemEntry item, Screen parentScreen) {
         this(item != null ? fromItemEntry(item) : null, parentScreen);
     }
 
-    /**
-     * Constructs the upload screen in default creation mode.
-     */
     public AdminUploadScreen(Screen parentScreen) {
         this((AdminPayloadBuilder.DraftItem) null, parentScreen);
     }
 
-    /**
-     * Factory method creating a blank item draft with safe defaults.
-     */
     private static AdminPayloadBuilder.DraftItem createEmptyDraft() {
         AdminPayloadBuilder.DraftItem empty = new AdminPayloadBuilder.DraftItem();
         empty.isCrateItem = true;
@@ -159,9 +150,6 @@ public class AdminUploadScreen extends Screen {
         return empty;
     }
 
-    /**
-     * Maps an existing ItemEntry into an editable DraftItem model.
-     */
     private static AdminPayloadBuilder.DraftItem fromItemEntry(ItemEntry item) {
         AdminPayloadBuilder.DraftItem d = new AdminPayloadBuilder.DraftItem();
         d.isCrateItem = item.isCrateItem();
@@ -200,11 +188,17 @@ public class AdminUploadScreen extends Screen {
 
     @Override
     protected void init() {
-        // Parse lore from NBT RawData or fallback to itemHuman
-        if (draft.rawData != null && !draft.rawData.isBlank()) {
+        // Populate loreLines from sourceStack, NBT RawData, or fallback itemHuman
+        if ((draft.loreLines == null || draft.loreLines.isEmpty()) && draft.sourceStack != null && !draft.sourceStack.isEmpty()) {
+            var loreComp = draft.sourceStack.get(DataComponents.LORE);
+            if (loreComp != null && !loreComp.lines().isEmpty()) {
+                draft.loreLines = new ArrayList<>(loreComp.lines());
+            }
+        }
+        if ((draft.loreLines == null || draft.loreLines.isEmpty()) && draft.rawData != null && !draft.rawData.isBlank()) {
             List<Component> parsed = RawDataParser.parseLore(draft.rawData);
             if (parsed != null && !parsed.isEmpty()) {
-                draft.loreLines = parsed;
+                draft.loreLines = new ArrayList<>(parsed);
             }
         }
         if ((draft.loreLines == null || draft.loreLines.isEmpty()) && draft.itemHuman != null && !draft.itemHuman.isBlank()) {
@@ -238,9 +232,6 @@ public class AdminUploadScreen extends Screen {
         rebuildLayout();
     }
 
-    /**
-     * Clears and constructs all form widgets, inputs, and action buttons.
-     */
     private void rebuildLayout() {
         this.clearWidgets();
 
@@ -257,7 +248,7 @@ public class AdminUploadScreen extends Screen {
         int rowH = 17;
         int curY = panelTop + 52;
 
-        // --- Mode Toggle: [ Crates | Misc ] (Only available when drafting a new item) ---
+        // --- Mode Toggle: [ Crates | Misc ] ---
         boolean isEditing = draft.itemId > 0;
         if (!isEditing) {
             int toggleW = (rightColW - 4) / 2;
@@ -266,6 +257,7 @@ public class AdminUploadScreen extends Screen {
                     b -> {
                         if (!draft.isCrateItem) {
                             draft.isCrateItem = true;
+                            isCategoryPickerOpen = false;
                             rebuildLayout();
                         }
                     }
@@ -277,6 +269,7 @@ public class AdminUploadScreen extends Screen {
                     b -> {
                         if (draft.isCrateItem) {
                             draft.isCrateItem = false;
+                            isCategoryPickerOpen = false;
                             rebuildLayout();
                         }
                     }
@@ -286,18 +279,24 @@ public class AdminUploadScreen extends Screen {
             curY += 20;
         }
 
-        // --- Category Selection Button (Crate or Group) ---
+        // --- Category Selection Button (Opens Tree Picker Modal) ---
         if (draft.isCrateItem) {
-            String crateName = availableCrates.isEmpty() ? "Crate: " + draft.crateId : availableCrates.get(selectedCrateIndex).name();
-            categorySelectButton = Button.builder(Component.literal("Crate: " + crateName), btn -> cycleCrate(1))
+            String crateName = availableCrates.isEmpty() ? "Crate #" + draft.crateId : availableCrates.get(selectedCrateIndex).name();
+            categorySelectButton = Button.builder(Component.literal("§e▼ §fCrate: §b" + crateName), btn -> openCategoryPickerModal())
                     .bounds(rightColX, curY, rightColW, 16).build();
         } else {
-            String groupName = availableGroups.isEmpty() ? "Group: " + draft.groupId : availableGroups.get(selectedGroupIndex).name();
-            categorySelectButton = Button.builder(Component.literal("Group: " + groupName), btn -> cycleGroup(1))
+            String groupName = availableGroups.isEmpty() ? "Group #" + draft.groupId : availableGroups.get(selectedGroupIndex).name();
+            categorySelectButton = Button.builder(Component.literal("§e▼ §fGroup: §d" + groupName), btn -> openCategoryPickerModal())
                     .bounds(rightColX, curY, rightColW, 16).build();
         }
         this.addRenderableWidget(categorySelectButton);
         curY += 20;
+
+        // Category tree search filter box
+        this.categoryFilterBox = new EditBox(this.font, 0, 0, 220, 14, Component.literal("Search category..."));
+        this.categoryFilterBox.setHint(Component.literal("§8Filter crates / groups..."));
+        this.categoryFilterBox.setResponder(s -> this.categoryPickerScroll = 0);
+        this.addWidget(this.categoryFilterBox);
 
         // --- Classification Tags (Crates Mode Only) ---
         if (draft.isCrateItem) {
@@ -309,6 +308,8 @@ public class AdminUploadScreen extends Screen {
                 Button tagBtn = Button.builder(Component.literal(currentVal), btn -> {
                     this.activeTagIndex = tagSlot;
                     this.isTagPickerOpen = true;
+                    this.isCategoryPickerOpen = false;
+                    this.isLoreModalOpen = false;
                     this.tagPickerScroll = 0;
                     if (this.tagFilterBox != null) {
                         this.tagFilterBox.setValue("");
@@ -321,13 +322,11 @@ public class AdminUploadScreen extends Screen {
                 curY += rowH;
             }
 
-            // Tag search filter box
             this.tagFilterBox = new EditBox(this.font, 0, 0, 140, 14, Component.literal("Search tag..."));
             this.tagFilterBox.setHint(Component.literal("§8Filter tags..."));
             this.tagFilterBox.setResponder(s -> this.tagPickerScroll = 0);
             this.addWidget(this.tagFilterBox);
 
-            // Win % (Crates Mode Only)
             winPercentageBox = createField(rightColX + labelOffset, curY, inputW, fieldH, draft.winPercentage != null ? draft.winPercentage : "0%");
             curY += rowH;
         } else {
@@ -390,13 +389,13 @@ public class AdminUploadScreen extends Screen {
         this.addRenderableWidget(editLoreButton);
 
         // Lore Modal MultiLineEditBox
-        int modalW = 340;
-        int modalH = 220;
+        int modalW = 360;
+        int modalH = 230;
         int modalX = (this.width - modalW) / 2;
         int modalY = (this.height - modalH) / 2;
 
         this.loreEditBox = MultiLineEditBox.builder()
-                .build(this.font, modalW - 24, modalH - 62, Component.literal("Lore"));
+                .build(this.font, modalW - 24, modalH - 64, Component.literal("Lore"));
         this.loreEditBox.setPosition(modalX + 12, modalY + 28);
         this.addWidget(this.loreEditBox);
     }
@@ -408,12 +407,102 @@ public class AdminUploadScreen extends Screen {
         return box;
     }
 
-    /**
-     * Serializes form state and coordinates the two-step REST upload:
-     * 1. Submits metadata JSON via POST /api/v1/admin/item or PATCH /api/v1/admin/item/{id}.
-     * 2. If a local image file was staged, uploads binary via multipart/form-data.
-     * 3. Evicts stale texture caches and transitions back to the item list.
-     */
+    /** Opens the collapsible Crate / Misc Group tree selector modal. */
+    private void openCategoryPickerModal() {
+        this.isCategoryPickerOpen = true;
+        this.isTagPickerOpen = false;
+        this.isLoreModalOpen = false;
+        this.categoryPickerScroll = 0;
+        if (this.categoryFilterBox != null) {
+            this.categoryFilterBox.setValue("");
+            this.categoryFilterBox.setFocused(true);
+        }
+    }
+
+    /** Builds the flattened list of visible tree rows for either Crates or Misc Groups. */
+    private List<TreeRow> buildVisibleCategoryTree(String filterQuery) {
+        List<TreeRow> rows = new ArrayList<>();
+        String q = filterQuery == null ? "" : filterQuery.trim().toLowerCase();
+        boolean filtering = !q.isEmpty();
+
+        if (draft.isCrateItem) {
+            String[] sections = {"Seasonal", "Side", "Misc"};
+            for (String sec : sections) {
+                List<CrateEntry> matches = availableCrates.stream()
+                        .filter(c -> {
+                            String cType = (c.crateType() == null || c.crateType().isBlank()) ? "Misc" : c.crateType().trim();
+                            if (sec.equals("Misc")) {
+                                return !cType.equalsIgnoreCase("Seasonal") && !cType.equalsIgnoreCase("Side");
+                            }
+                            return cType.equalsIgnoreCase(sec);
+                        })
+                        .filter(c -> !filtering || c.name().toLowerCase().contains(q) || String.valueOf(c.id()).equals(q))
+                        .toList();
+
+                if (matches.isEmpty()) continue;
+
+                rows.add(new TreeRow(true, sec, sec + " Crates", -1, matches.size()));
+                if (filtering || expandedTreeSections.contains(sec)) {
+                    for (CrateEntry c : matches) {
+                        rows.add(new TreeRow(false, sec, c.name(), c.id(), c.items().size()));
+                    }
+                }
+            }
+        } else {
+            String[] sections = {"Unsorted", "Voucher", "Event", "Furniture"};
+            for (String sec : sections) {
+                List<MiscGroupEntry> matches = availableGroups.stream()
+                        .filter(g -> {
+                            String gType = (g.groupType() == null || g.groupType().isBlank() || g.groupType().equalsIgnoreCase("None") || g.groupType().equalsIgnoreCase("null"))
+                                    ? "Unsorted"
+                                    : g.groupType().trim();
+                            if (sec.equals("Unsorted")) {
+                                return !gType.equalsIgnoreCase("Voucher") && !gType.equalsIgnoreCase("Event") && !gType.equalsIgnoreCase("Furniture");
+                            }
+                            return gType.equalsIgnoreCase(sec);
+                        })
+                        .filter(g -> !filtering || g.name().toLowerCase().contains(q) || String.valueOf(g.id()).equals(q))
+                        .toList();
+
+                if (matches.isEmpty()) continue;
+
+                rows.add(new TreeRow(true, sec, sec + " Groups", -1, matches.size()));
+                if (filtering || expandedTreeSections.contains(sec)) {
+                    for (MiscGroupEntry g : matches) {
+                        rows.add(new TreeRow(false, sec, g.name(), g.id(), g.items().size()));
+                    }
+                }
+            }
+        }
+        return rows;
+    }
+
+    private void selectCrateById(int crateId) {
+        draft.crateId = crateId;
+        for (int i = 0; i < availableCrates.size(); i++) {
+            if (availableCrates.get(i).id() == crateId) {
+                selectedCrateIndex = i;
+                if (categorySelectButton != null) {
+                    categorySelectButton.setMessage(Component.literal("§e▼ §fCrate: §b" + availableCrates.get(i).name()));
+                }
+                break;
+            }
+        }
+    }
+
+    private void selectGroupById(int groupId) {
+        draft.groupId = groupId;
+        for (int i = 0; i < availableGroups.size(); i++) {
+            if (availableGroups.get(i).id() == groupId) {
+                selectedGroupIndex = i;
+                if (categorySelectButton != null) {
+                    categorySelectButton.setMessage(Component.literal("§e▼ §fGroup: §d" + availableGroups.get(i).name()));
+                }
+                break;
+            }
+        }
+    }
+
     private void executeUpload() {
         if (nameBox.getValue().trim().isEmpty()) {
             statusMessage = "Item name is required!";
@@ -427,7 +516,12 @@ public class AdminUploadScreen extends Screen {
             draft.groupId = availableGroups.get(selectedGroupIndex).id();
         }
 
+        String previousName = draft.itemName != null ? draft.itemName : "";
         draft.itemName = nameBox.getValue().trim();
+        if (draft.itemNameHtml == null || draft.itemNameHtml.isBlank() || !draft.itemName.equals(previousName)) {
+            draft.itemNameHtml = AdminPayloadBuilder.componentToHtml(Component.literal(draft.itemName));
+            updateRawDataCustomName(draft.itemName);
+        }
         if (draft.isCrateItem) {
             draft.rarityHtml = "<span>" + draft.rarityHuman + "</span>";
         } else {
@@ -458,12 +552,11 @@ public class AdminUploadScreen extends Screen {
                         if (draft.pendingImageFile != null && finalItemId > 0) {
                             statusMessage = "Uploading image icon...";
                             statusColor = 0xFFFFFF55;
-                            AdminApiClient.uploadItemIcon(finalItemId, draft.pendingImageFile).thenAccept(imgRes -> {
+                            AdminApiClient.uploadItemIcon(finalItemId, draft.pendingImageFile, !draft.isCrateItem).thenAccept(imgRes -> {
                                 if (this.minecraft != null) {
                                     this.minecraft.execute(() -> {
                                         updateLocalCache(finalItemId);
 
-                                        // Invalidate in-memory and texture manager caches
                                         TextureDownloader.evictCache("crate_" + finalItemId);
                                         TextureDownloader.evictCache("misc_" + finalItemId);
                                         TextureDownloader.evictCache("admin_" + finalItemId);
@@ -503,10 +596,57 @@ public class AdminUploadScreen extends Screen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean bl) {
+        // Modal 0: Collapsible Crate / Misc Group Tree Picker Click Interception
+        if (isCategoryPickerOpen) {
+            int modalW = 280;
+            int modalH = 240;
+            int modalX = (this.width - modalW) / 2;
+            int modalY = (this.height - modalH) / 2;
+
+            if (event.x() < modalX || event.x() > modalX + modalW || event.y() < modalY || event.y() > modalY + modalH) {
+                this.isCategoryPickerOpen = false;
+                return true;
+            }
+
+            if (event.y() >= modalY + 22 && event.y() <= modalY + 36) {
+                this.categoryFilterBox.setFocused(true);
+                return true;
+            } else {
+                this.categoryFilterBox.setFocused(false);
+            }
+
+            int listY = modalY + 40;
+            int listH = modalH - 48;
+            int rowH = 14;
+
+            if (event.y() >= listY && event.y() <= listY + listH) {
+                int clickedIdx = categoryPickerScroll + (int) ((event.y() - listY) / rowH);
+                if (clickedIdx >= 0 && clickedIdx < visibleTreeRows.size()) {
+                    TreeRow row = visibleTreeRows.get(clickedIdx);
+                    if (row.isHeader()) {
+                        if (expandedTreeSections.contains(row.sectionKey())) {
+                            expandedTreeSections.remove(row.sectionKey());
+                        } else {
+                            expandedTreeSections.add(row.sectionKey());
+                        }
+                    } else {
+                        if (draft.isCrateItem) {
+                            selectCrateById(row.targetId());
+                        } else {
+                            selectGroupById(row.targetId());
+                        }
+                        this.isCategoryPickerOpen = false;
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+
         // Modal 1: Lore Editor Dialog Click Interception
         if (isLoreModalOpen) {
-            int modalW = 340;
-            int modalH = 220;
+            int modalW = 360;
+            int modalH = 230;
             int modalX = (this.width - modalW) / 2;
             int modalY = (this.height - modalH) / 2;
 
@@ -516,18 +656,18 @@ public class AdminUploadScreen extends Screen {
             }
 
             if (event.x() >= modalX + 12 && event.x() <= modalX + modalW - 12
-                    && event.y() >= modalY + 28 && event.y() <= modalY + modalH - 34) {
+                    && event.y() >= modalY + 28 && event.y() <= modalY + modalH - 36) {
                 this.loreEditBox.setFocused(true);
                 return this.loreEditBox.mouseClicked(event, bl);
             }
 
             int btnY = modalY + modalH - 26;
             if (event.y() >= btnY && event.y() <= btnY + 18) {
-                if (event.x() >= modalX + 70 && event.x() <= modalX + 150) {
+                if (event.x() >= modalX + 80 && event.x() <= modalX + 160) {
                     saveAndCloseLoreModal();
                     return true;
                 }
-                if (event.x() >= modalX + 170 && event.x() <= modalX + 250) {
+                if (event.x() >= modalX + 180 && event.x() <= modalX + 260) {
                     this.isLoreModalOpen = false;
                     return true;
                 }
@@ -569,10 +709,10 @@ public class AdminUploadScreen extends Screen {
             return true;
         }
 
-        // Right-Click Cycling for Category and Rarity
+        // Right-Click Quick Cycling for Category and Rarity
         if (event.button() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
             if (categorySelectButton != null && categorySelectButton.isMouseOver(event.x(), event.y())) {
-                if (draft.isCrateItem) cycleCrate(-1); else cycleGroup(-1);
+                if (draft.isCrateItem) cycleCrate(1); else cycleGroup(1);
                 return true;
             }
             if (rarityButton != null && rarityButton.isMouseOver(event.x(), event.y())) {
@@ -595,39 +735,19 @@ public class AdminUploadScreen extends Screen {
                 if (event.x() >= tabX && event.x() <= tabX + tabW) {
                     if (this.minecraft != null) {
                         if (i == 1) {
-                            if (this.parentScreen instanceof AdminItemListScreen) {
-                                this.minecraft.setScreen(this.parentScreen);
-                            } else {
-                                this.minecraft.setScreen(new AdminItemListScreen(this.parentScreen));
-                            }
+                            this.minecraft.setScreen(this.parentScreen instanceof AdminItemListScreen ? this.parentScreen : new AdminItemListScreen(this.parentScreen));
                             return true;
                         } else if (i == 2) {
-                            if (this.parentScreen instanceof ManageItemOrderScreen) {
-                                this.minecraft.setScreen(this.parentScreen);
-                            } else {
-                                this.minecraft.setScreen(new ManageItemOrderScreen(this.parentScreen));
-                            }
+                            this.minecraft.setScreen(this.parentScreen instanceof ManageItemOrderScreen ? this.parentScreen : new ManageItemOrderScreen(this.parentScreen));
                             return true;
                         } else if (i == 3) {
-                            if (this.parentScreen instanceof ManageCratesScreen) {
-                                this.minecraft.setScreen(this.parentScreen);
-                            } else {
-                                this.minecraft.setScreen(new ManageCratesScreen(this.parentScreen));
-                            }
+                            this.minecraft.setScreen(this.parentScreen instanceof ManageCratesScreen ? this.parentScreen : new ManageCratesScreen(this.parentScreen));
                             return true;
                         } else if (i == 4) {
-                            if (this.parentScreen instanceof SetManagementScreen) {
-                                this.minecraft.setScreen(this.parentScreen);
-                            } else {
-                                this.minecraft.setScreen(new SetManagementScreen(this.parentScreen));
-                            }
+                            this.minecraft.setScreen(this.parentScreen instanceof SetManagementScreen ? this.parentScreen : new SetManagementScreen(this.parentScreen));
                             return true;
                         } else if (i == 5) {
-                            if (this.parentScreen instanceof MissingImagesScreen) {
-                                this.minecraft.setScreen(this.parentScreen);
-                            } else {
-                                this.minecraft.setScreen(new MissingImagesScreen(this.parentScreen));
-                            }
+                            this.minecraft.setScreen(this.parentScreen instanceof MissingImagesScreen ? this.parentScreen : new MissingImagesScreen(this.parentScreen));
                             return true;
                         }
                     }
@@ -642,6 +762,9 @@ public class AdminUploadScreen extends Screen {
 
     @Override
     public boolean charTyped(CharacterEvent event) {
+        if (isCategoryPickerOpen && this.categoryFilterBox != null && this.categoryFilterBox.isFocused()) {
+            return this.categoryFilterBox.charTyped(event);
+        }
         if (isLoreModalOpen && this.loreEditBox != null && this.loreEditBox.isFocused()) {
             return this.loreEditBox.charTyped(event);
         }
@@ -653,6 +776,15 @@ public class AdminUploadScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
+        if (isCategoryPickerOpen) {
+            if (event.key() == GLFW.GLFW_KEY_ESCAPE) {
+                this.isCategoryPickerOpen = false;
+                return true;
+            }
+            if (this.categoryFilterBox != null && this.categoryFilterBox.isFocused()) {
+                return this.categoryFilterBox.keyPressed(event);
+            }
+        }
         if (isLoreModalOpen) {
             if (event.key() == GLFW.GLFW_KEY_ESCAPE) {
                 this.isLoreModalOpen = false;
@@ -676,6 +808,13 @@ public class AdminUploadScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (isCategoryPickerOpen) {
+            categoryPickerScroll = Mth.clamp(categoryPickerScroll - (int) verticalAmount, 0, categoryPickerMaxScroll);
+            return true;
+        }
+        if (isLoreModalOpen && this.loreEditBox != null) {
+            return this.loreEditBox.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
+        }
         if (isTagPickerOpen) {
             String filter = this.tagFilterBox.getValue().trim().toLowerCase();
             int count = (int) KNOWN_TAGS.stream().filter(t -> filter.isEmpty() || t.toLowerCase().contains(filter)).count();
@@ -704,7 +843,7 @@ public class AdminUploadScreen extends Screen {
         String[] adminTabs = {"Add Item", "Item List", "Manage Item Order", "Manage Crates", "Set Management", "Missing Images"};
         int tabX = panelLeft + 12;
         for (int i = 0; i < adminTabs.length; i++) {
-            int col = (i == 0) ? 0xFF55FFFF : 0xFF8E95A5; // Tab 0 ("Add Item") cyan active highlight
+            int col = (i == 0) ? 0xFF55FFFF : 0xFF8E95A5;
             graphics.text(this.font, Component.literal(adminTabs[i]), tabX, panelTop + 8, col);
             tabX += this.font.width(adminTabs[i]) + 14;
         }
@@ -717,7 +856,7 @@ public class AdminUploadScreen extends Screen {
                 : "§6Adding new " + (draft.isCrateItem ? "crate" : "misc") + " item directly to the database via API.";
         graphics.text(this.font, Component.literal(noticeText), panelLeft + 14, panelTop + 33, 0xFFFFAA00);
 
-        // --- Left Panel: Preview Card Box (Dark violet styling) ---
+        // --- Left Panel: Preview Card Box ---
         int leftW = panelW / 2 - 16;
         int leftH = panelH - 60;
         int leftX = panelLeft + 10;
@@ -735,12 +874,10 @@ public class AdminUploadScreen extends Screen {
         graphics.fill(iconBoxX, iconBoxY, iconBoxX + iconBoxSize, iconBoxY + iconBoxSize, 0xFF08040C);
         graphics.outline(iconBoxX, iconBoxY, iconBoxSize, iconBoxSize, 0xFF5C1656);
 
-        // Preview priority: Staged local file -> Remote web icon -> Held ItemStack -> "No Icon" placeholder
         if (localPreviewIdentifier != null) {
             int maxDim = 36;
             int spriteX = iconBoxX + (iconBoxSize - maxDim) / 2;
             int spriteY = iconBoxY + (iconBoxSize - maxDim) / 2;
-
             graphics.blit(RenderPipelines.GUI_TEXTURED, localPreviewIdentifier, spriteX, spriteY, 0.0F, 0.0F, maxDim, maxDim, maxDim, maxDim);
         } else if (draft.iconUrl != null && !draft.iconUrl.isBlank()) {
             String prefix = draft.isCrateItem ? "crate_" : "misc_";
@@ -772,7 +909,8 @@ public class AdminUploadScreen extends Screen {
         }
 
         int maxHeaderW = iconBoxX - leftX - 16;
-        Component nameComp = Component.literal("§fName: §b" + (draft.itemName != null ? draft.itemName : "Unknown"));
+        String previewName = (nameBox != null && !nameBox.getValue().isBlank()) ? nameBox.getValue().trim() : (draft.itemName != null ? draft.itemName : "Unknown");
+        Component nameComp = Component.literal("§fName: §b" + previewName);
         if (this.font.width(nameComp) > maxHeaderW) {
             String truncated = this.font.substrByWidth(nameComp, maxHeaderW - 6).getString() + "..";
             graphics.text(this.font, Component.literal(truncated), leftX + 10, leftY + 22, 0xFFFFFFFF);
@@ -789,23 +927,7 @@ public class AdminUploadScreen extends Screen {
         int maxLoreW = leftW - 20;
         int maxLoreBottom = leftY + leftH - 10;
 
-        List<Component> rawLore = new ArrayList<>();
-        if (draft.loreLines != null && !draft.loreLines.isEmpty()) {
-            rawLore.addAll(draft.loreLines);
-        } else if (draft.sourceStack != null) {
-            var loreComponent = draft.sourceStack.get(DataComponents.LORE);
-            if (loreComponent != null) {
-                rawLore.addAll(loreComponent.lines());
-            }
-        } else if (draft.rawData != null && !draft.rawData.isBlank()) {
-            List<Component> parsed = RawDataParser.parseLore(draft.rawData);
-            if (parsed != null && !parsed.isEmpty()) {
-                rawLore.addAll(parsed);
-            }
-        } else if (draft.itemHuman != null && !draft.itemHuman.isBlank()) {
-            rawLore.addAll(parseAndStyleLore(draft.itemHuman, draft.itemName));
-        }
-
+        List<Component> rawLore = resolveCurrentLoreComponents();
         if (!rawLore.isEmpty()) {
             for (Component lineComp : rawLore) {
                 var splitLines = this.font.split(lineComp, maxLoreW);
@@ -857,6 +979,84 @@ public class AdminUploadScreen extends Screen {
         }
 
         super.extractRenderState(graphics, mouseX, mouseY, a);
+
+        // --- Modal 0: Collapsible Crate / Misc Group Tree Picker ---
+        if (isCategoryPickerOpen) {
+            int modalW = 280;
+            int modalH = 240;
+            int modalX = (this.width - modalW) / 2;
+            int modalY = (this.height - modalH) / 2;
+
+            graphics.fill(0, 0, this.width, this.height, 0xB8000000);
+            graphics.fill(modalX, modalY, modalX + modalW, modalY + modalH, 0xFF14071D);
+            graphics.outline(modalX, modalY, modalW, modalH, 0xFF8B2582);
+
+            String title = draft.isCrateItem ? "Select Target Crate" : "Select Misc Group";
+            graphics.centeredText(this.font, Component.literal("§b§l" + title), modalX + modalW / 2, modalY + 7, 0xFFFFFFFF);
+
+            int filterY = modalY + 22;
+            this.categoryFilterBox.setPosition(modalX + 10, filterY);
+            this.categoryFilterBox.setWidth(modalW - 20);
+            this.categoryFilterBox.extractRenderState(graphics, 0, 0, 0.0F);
+
+            String filter = this.categoryFilterBox.getValue();
+            this.visibleTreeRows.clear();
+            this.visibleTreeRows.addAll(buildVisibleCategoryTree(filter));
+
+            int listY = modalY + 40;
+            int listH = modalH - 48;
+            int rowHModal = 14;
+            int maxVisible = listH / rowHModal;
+
+            this.categoryPickerMaxScroll = Math.max(0, visibleTreeRows.size() - maxVisible);
+            this.categoryPickerScroll = Mth.clamp(this.categoryPickerScroll, 0, this.categoryPickerMaxScroll);
+
+            graphics.enableScissor(modalX + 6, listY, modalX + modalW - 6, listY + listH);
+
+            int activeTargetId = draft.isCrateItem ? draft.crateId : draft.groupId;
+
+            for (int i = 0; i < maxVisible && (categoryPickerScroll + i) < visibleTreeRows.size(); i++) {
+                TreeRow row = visibleTreeRows.get(categoryPickerScroll + i);
+                int ry = listY + (i * rowHModal);
+
+                boolean hovered = mouseX >= modalX + 8 && mouseX <= modalX + modalW - 10
+                        && mouseY >= ry && mouseY < ry + rowHModal;
+
+                if (row.isHeader()) {
+                    graphics.fill(modalX + 8, ry, modalX + modalW - 10, ry + rowHModal - 1, hovered ? 0xFF3A184E : 0xFF260F35);
+                    boolean isOpen = !filter.isBlank() || expandedTreeSections.contains(row.sectionKey());
+                    String arrow = isOpen ? "§d▼ " : "§8▶ ";
+                    String headerText = arrow + "§e§l" + row.label() + " §8(" + row.itemCount() + ")";
+                    graphics.text(this.font, Component.literal(headerText), modalX + 12, ry + 3, 0xFFFFFFFF);
+                } else {
+                    boolean isSelected = (row.targetId() == activeTargetId);
+                    if (isSelected) {
+                        graphics.fill(modalX + 8, ry, modalX + modalW - 10, ry + rowHModal - 1, 0x552E7D32);
+                    } else if (hovered) {
+                        graphics.fill(modalX + 8, ry, modalX + modalW - 10, ry + rowHModal - 1, 0x44BA68C8);
+                    }
+
+                    String prefix = isSelected ? "  §a✔ §f" : "    §7• §f";
+                    String suffix = " §8[" + row.itemCount() + "]";
+                    String fullLabel = prefix + row.label() + suffix;
+                    int maxRowW = modalW - 26;
+                    if (this.font.width(fullLabel) > maxRowW) {
+                        fullLabel = this.font.substrByWidth(Component.literal(fullLabel), maxRowW - 6).getString() + "..";
+                    }
+                    graphics.text(this.font, Component.literal(fullLabel), modalX + 12, ry + 3, 0xFFFFFFFF);
+                }
+            }
+
+            graphics.disableScissor();
+
+            if (categoryPickerMaxScroll > 0) {
+                int barX = modalX + modalW - 7;
+                int barH = Math.max(12, (int) ((float) maxVisible / visibleTreeRows.size() * listH));
+                int barY = listY + (int) ((float) categoryPickerScroll / categoryPickerMaxScroll * (listH - barH));
+                graphics.fill(barX, listY, barX + 3, listY + listH, 0xFF220D30);
+                graphics.fill(barX, barY, barX + 3, barY + barH, 0xFFBA68C8);
+            }
+        }
 
         // --- Modal 1: Tag Picker Dialog ---
         if (isTagPickerOpen) {
@@ -911,8 +1111,8 @@ public class AdminUploadScreen extends Screen {
 
         // --- Modal 2: Multi-line Lore Editor Dialog ---
         if (isLoreModalOpen) {
-            int modalW = 340;
-            int modalH = 220;
+            int modalW = 360;
+            int modalH = 230;
             int modalX = (this.width - modalW) / 2;
             int modalY = (this.height - modalH) / 2;
 
@@ -925,16 +1125,55 @@ public class AdminUploadScreen extends Screen {
             this.loreEditBox.extractRenderState(graphics, 0, 0, 0.0F);
 
             int btnY = modalY + modalH - 26;
-            boolean doneHovered = mouseX >= modalX + 70 && mouseX <= modalX + 150 && mouseY >= btnY && mouseY <= btnY + 18;
-            graphics.fill(modalX + 70, btnY, modalX + 150, btnY + 18, doneHovered ? 0xFF2E7D32 : 0xFF1B5E20);
-            graphics.outline(modalX + 70, btnY, 80, 18, 0xFFA5D6A7);
-            graphics.centeredText(this.font, Component.literal("§aDone"), modalX + 110, btnY + 5, 0xFFFFFFFF);
+            boolean doneHovered = mouseX >= modalX + 80 && mouseX <= modalX + 160 && mouseY >= btnY && mouseY <= btnY + 18;
+            graphics.fill(modalX + 80, btnY, modalX + 160, btnY + 18, doneHovered ? 0xFF2E7D32 : 0xFF1B5E20);
+            graphics.outline(modalX + 80, btnY, 80, 18, 0xFFA5D6A7);
+            graphics.centeredText(this.font, Component.literal("§aDone"), modalX + 120, btnY + 5, 0xFFFFFFFF);
 
-            boolean cancelHovered = mouseX >= modalX + 170 && mouseX <= modalX + 250 && mouseY >= btnY && mouseY <= btnY + 18;
-            graphics.fill(modalX + 170, btnY, modalX + 250, btnY + 18, cancelHovered ? 0xFF555555 : 0xFF333333);
-            graphics.outline(modalX + 170, btnY, 80, 18, 0xFF888888);
-            graphics.centeredText(this.font, Component.literal("§7Cancel"), modalX + 210, btnY + 5, 0xFFFFFFFF);
+            boolean cancelHovered = mouseX >= modalX + 180 && mouseX <= modalX + 260 && mouseY >= btnY && mouseY <= btnY + 18;
+            graphics.fill(modalX + 180, btnY, modalX + 260, btnY + 18, cancelHovered ? 0xFF555555 : 0xFF333333);
+            graphics.outline(modalX + 180, btnY, 80, 18, 0xFF888888);
+            graphics.centeredText(this.font, Component.literal("§7Cancel"), modalX + 220, btnY + 5, 0xFFFFFFFF);
         }
+    }
+
+    /** Resolves the active lore components from all available draft sources in priority order. */
+    private List<Component> resolveCurrentLoreComponents() {
+        List<Component> result = new ArrayList<>();
+        if (draft.loreLines != null && !draft.loreLines.isEmpty()) {
+            result.addAll(draft.loreLines);
+        } else if (draft.sourceStack != null && !draft.sourceStack.isEmpty()) {
+            var loreComponent = draft.sourceStack.get(DataComponents.LORE);
+            if (loreComponent != null && !loreComponent.lines().isEmpty()) {
+                result.addAll(loreComponent.lines());
+            }
+        }
+        if (result.isEmpty() && draft.rawData != null && !draft.rawData.isBlank()) {
+            List<Component> parsed = RawDataParser.parseLore(draft.rawData);
+            if (parsed != null && !parsed.isEmpty()) {
+                result.addAll(parsed);
+            }
+        }
+        if (result.isEmpty() && draft.itemHuman != null && !draft.itemHuman.isBlank()) {
+            result.addAll(parseAndStyleLore(draft.itemHuman, draft.itemName));
+        }
+        if (result.isEmpty() && draft.itemHtml != null && !draft.itemHtml.isBlank()) {
+            String stripped = draft.itemHtml
+                    .replaceAll("(?i)<br\\s*/?>", "\n")
+                    .replaceAll("<[^>]+>", "");
+            List<String> filteredLines = new ArrayList<>();
+            String[] lines = stripped.split("\n");
+            for (int i = 0; i < lines.length; i++) {
+                String trimmed = lines[i].trim();
+                // Skip the top decorative title header line (e.g. "❀ Empty Jar ❀")
+                if (i == 0 && trimmed.startsWith("❀") && trimmed.endsWith("❀")) {
+                    continue;
+                }
+                filteredLines.add(lines[i]);
+            }
+            result.addAll(parseAndStyleLore(String.join("\n", filteredLines), draft.itemName));
+        }
+        return result;
     }
 
     @Override
@@ -944,9 +1183,6 @@ public class AdminUploadScreen extends Screen {
         }
     }
 
-    /**
-     * Spawns an OS file chooser dialog to select an image (.png, .gif, .jpg, .jpeg) for icon upload.
-     */
     private void openImageFileChooser() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             PointerBuffer filters = stack.mallocPointer(4);
@@ -985,9 +1221,6 @@ public class AdminUploadScreen extends Screen {
         return name.substring(0, maxLen - 2) + "..";
     }
 
-    /**
-     * Loads a selected local image into a Minecraft {@link DynamicTexture} for GUI previewing.
-     */
     private void loadLocalPreviewTexture(File file) {
         if (this.minecraft == null) return;
         try (FileInputStream fis = new FileInputStream(file)) {
@@ -1041,45 +1274,37 @@ public class AdminUploadScreen extends Screen {
     private void cycleCrate(int delta) {
         if (availableCrates.isEmpty()) return;
         selectedCrateIndex = (selectedCrateIndex + delta + availableCrates.size()) % availableCrates.size();
-        draft.crateId = availableCrates.get(selectedCrateIndex).id();
-        if (categorySelectButton != null) {
-            categorySelectButton.setMessage(Component.literal("Crate: " + availableCrates.get(selectedCrateIndex).name()));
-        }
+        selectCrateById(availableCrates.get(selectedCrateIndex).id());
     }
 
     private void cycleGroup(int delta) {
         if (availableGroups.isEmpty()) return;
         selectedGroupIndex = (selectedGroupIndex + delta + availableGroups.size()) % availableGroups.size();
-        draft.groupId = availableGroups.get(selectedGroupIndex).id();
-        if (categorySelectButton != null) {
-            categorySelectButton.setMessage(Component.literal("Group: " + availableGroups.get(selectedGroupIndex).name()));
-        }
+        selectGroupById(availableGroups.get(selectedGroupIndex).id());
     }
 
     private void openLoreEditorModal() {
         this.isLoreModalOpen = true;
         this.isTagPickerOpen = false;
+        this.isCategoryPickerOpen = false;
 
+        List<Component> currentLines = resolveCurrentLoreComponents();
         String rawContent = "";
-        if (draft.loreLines != null && !draft.loreLines.isEmpty()) {
+
+        if (!currentLines.isEmpty()) {
             StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < draft.loreLines.size(); i++) {
-                sb.append(draft.loreLines.get(i).getString());
-                if (i < draft.loreLines.size() - 1) sb.append("\n");
+            for (int i = 0; i < currentLines.size(); i++) {
+                sb.append(componentToEditableCodes(currentLines.get(i)));
+                if (i < currentLines.size() - 1) sb.append("\n");
             }
             rawContent = sb.toString();
         } else if (draft.itemHuman != null && !draft.itemHuman.isBlank()) {
-            rawContent = draft.itemHuman;
-        } else if (draft.rawData != null && !draft.rawData.isBlank()) {
-            List<Component> parsed = RawDataParser.parseLore(draft.rawData);
-            if (parsed != null && !parsed.isEmpty()) {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < parsed.size(); i++) {
-                    sb.append(parsed.get(i).getString());
-                    if (i < parsed.size() - 1) sb.append("\n");
-                }
-                rawContent = sb.toString();
-            }
+            rawContent = draft.itemHuman.replace('§', '&');
+        } else if (draft.itemHtml != null && !draft.itemHtml.isBlank()) {
+            String stripped = draft.itemHtml
+                    .replaceAll("(?i)<br\\s*/?>", "\n")
+                    .replaceAll("<[^>]+>", "");
+            rawContent = stripped.replaceFirst("^\\s*❀[^\\n]*❀\\s*\\n?", "");
         }
 
         String cleanContent = rawContent
@@ -1088,23 +1313,278 @@ public class AdminUploadScreen extends Screen {
                 .replace("\r\n", "\n")
                 .replace("\r", "\n")
                 .replaceAll("(?i)<br\\s*/?>", "\n")
-                .replaceAll("(?i)[§&][0-9a-fk-or]", "")
-                .replaceAll("▶\\s*▶", "▶")
-                .replaceAll("◀\\s*◀", "◀");
+                .replace('§', '&');
 
+        int modalW = 360;
+        int modalH = 230;
+        int modalX = (this.width - modalW) / 2;
+        int modalY = (this.height - modalH) / 2;
+
+        this.removeWidget(this.loreEditBox);
+        this.loreEditBox = MultiLineEditBox.builder()
+                .setPlaceholder(Component.literal("§8Use &a, &l, or &#RRGGBB for colors..."))
+                .build(this.font, modalW - 24, modalH - 64, Component.literal("Lore"));
+        this.loreEditBox.setPosition(modalX + 12, modalY + 28);
         this.loreEditBox.setValue(cleanContent);
         this.loreEditBox.setFocused(true);
+        this.addWidget(this.loreEditBox);
     }
 
     private void saveAndCloseLoreModal() {
-        String content = this.loreEditBox.getValue();
-        draft.itemHuman = content.replaceAll("(?i)[§&][0-9a-fk-or]", "").trim();
-        draft.itemHtml = null; // Force HTML regeneration from edited plain text
-        draft.loreLines = parseAndStyleLore(draft.itemHuman, draft.itemName);
+        String content = this.loreEditBox.getValue()
+                .replace("\r\n", "\n")
+                .replace("\r", "\n");
+
+        // Parse edited lines with full &color and &#RRGGBB hex support for preview & HTML export
+        List<Component> styledLines = parseEditableCodesToComponents(content);
+
+        // Strip any stale leading "❀ ... ❀" title line so it never duplicates the current item name
+        while (!styledLines.isEmpty()) {
+            String firstPlain = styledLines.get(0).getString().trim();
+            if (firstPlain.startsWith("❀") && firstPlain.endsWith("❀")) {
+                styledLines.remove(0);
+            } else {
+                break;
+            }
+        }
+        draft.loreLines = styledLines;
+
+        // Store clean plain text (without color codes or duplicate title header) in ItemHuman
+        StringBuilder plainSb = new StringBuilder();
+        for (int i = 0; i < styledLines.size(); i++) {
+            plainSb.append(styledLines.get(i).getString());
+            if (i < styledLines.size() - 1) plainSb.append("\n");
+        }
+        draft.itemHuman = plainSb.toString().trim();
+
+        // Rebuild ItemHTML directly from the styled components so exact colors sync to the website
+        StringBuilder htmlSb = new StringBuilder();
+        String currentName = (nameBox != null && !nameBox.getValue().trim().isEmpty())
+                ? nameBox.getValue().trim()
+                : (draft.itemName != null ? draft.itemName : "");
+        String titleHtml = (draft.itemNameHtml != null && !draft.itemNameHtml.isBlank() && currentName.equals(draft.itemName))
+                ? draft.itemNameHtml
+                : AdminPayloadBuilder.componentToHtml(Component.literal(currentName));
+
+        if (!titleHtml.isBlank()) {
+            htmlSb.append("<span style=\"color:#FFAA00;\">❀</span> ")
+                    .append(titleHtml)
+                    .append(" <span style=\"color:#FFAA00;\">❀</span>");
+            if (!styledLines.isEmpty()) {
+                htmlSb.append("<br>");
+            }
+        }
+        for (int i = 0; i < styledLines.size(); i++) {
+            Component line = styledLines.get(i);
+            if (line.getString().isEmpty()) {
+                htmlSb.append("<br>");
+            } else {
+                htmlSb.append(AdminPayloadBuilder.componentToHtml(line));
+                if (i < styledLines.size() - 1) htmlSb.append("<br>");
+            }
+        }
+        draft.itemHtml = htmlSb.toString();
+
+        // Also update RawData minecraft:lore so in-game card & rawData stay in sync
+        updateRawDataLore(styledLines);
+
         this.isLoreModalOpen = false;
     }
 
+    /**
+     * Converts a styled Minecraft Component into human-editable &code / &#RRGGBB text.
+     */
+    private String componentToEditableCodes(Component comp) {
+        if (comp == null) return "";
+        StringBuilder out = new StringBuilder();
+        final String[] lastCode = {""};
+
+        comp.visit((style, text) -> {
+            if (text.isEmpty()) return java.util.Optional.empty();
+
+            StringBuilder prefix = new StringBuilder();
+            if (style.getColor() != null) {
+                String hex = style.getColor().formatValue(); // e.g. "#FF5555" or "#A83279"
+                String legacy = hexToLegacyCode(hex);
+                prefix.append(legacy != null ? legacy : "&" + hex.toUpperCase());
+            }
+            if (style.isBold()) prefix.append("&l");
+            if (style.isItalic()) prefix.append("&o");
+            if (style.isUnderlined()) prefix.append("&n");
+            if (style.isStrikethrough()) prefix.append("&m");
+
+            String codeStr = prefix.toString();
+            if (!codeStr.equals(lastCode[0])) {
+                if (codeStr.isEmpty() && !lastCode[0].isEmpty()) {
+                    out.append("&r");
+                } else {
+                    out.append(codeStr);
+                }
+                lastCode[0] = codeStr;
+            }
+            out.append(text.replace('§', '&'));
+            return java.util.Optional.empty();
+        }, net.minecraft.network.chat.Style.EMPTY);
+
+        return out.toString();
+    }
+
+    /**
+     * Parses multi-line text containing &0-&f, &l/&o/&n/&m/&r, and &#RRGGBB codes into styled Components.
+     */
+    private List<Component> parseEditableCodesToComponents(String rawText) {
+        List<Component> result = new ArrayList<>();
+        if (rawText == null || rawText.isEmpty()) return result;
+
+        for (String line : rawText.split("\n", -1)) {
+            if (line.isEmpty()) {
+                result.add(Component.empty());
+                continue;
+            }
+            net.minecraft.network.chat.MutableComponent lineComp = Component.empty();
+            net.minecraft.network.chat.Style currentStyle = net.minecraft.network.chat.Style.EMPTY;
+            StringBuilder buf = new StringBuilder();
+
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if ((c == '&' || c == '§') && i + 1 < line.length()) {
+                    char next = line.charAt(i + 1);
+
+                    // Hex format: &#RRGGBB
+                    if (next == '#' && i + 7 < line.length()) {
+                        String hexStr = line.substring(i + 2, i + 8);
+                        if (hexStr.matches("(?i)[0-9a-f]{6}")) {
+                            if (!buf.isEmpty()) {
+                                lineComp.append(Component.literal(buf.toString()).setStyle(currentStyle));
+                                buf.setLength(0);
+                            }
+                            int rgb = Integer.parseInt(hexStr, 16);
+                            currentStyle = net.minecraft.network.chat.Style.EMPTY.withColor(rgb);
+                            i += 7;
+                            continue;
+                        }
+                    }
+
+                    // Legacy hex format: &x&R&R&G&G&B&B
+                    if (Character.toLowerCase(next) == 'x' && i + 13 < line.length()) {
+                        StringBuilder hex = new StringBuilder();
+                        boolean valid = true;
+                        for (int h = 0; h < 6; h++) {
+                            char p = line.charAt(i + 2 + h * 2);
+                            char d = line.charAt(i + 3 + h * 2);
+                            if ((p == '&' || p == '§') && Character.digit(d, 16) != -1) {
+                                hex.append(d);
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if (valid) {
+                            if (!buf.isEmpty()) {
+                                lineComp.append(Component.literal(buf.toString()).setStyle(currentStyle));
+                                buf.setLength(0);
+                            }
+                            int rgb = Integer.parseInt(hex.toString(), 16);
+                            currentStyle = net.minecraft.network.chat.Style.EMPTY.withColor(rgb);
+                            i += 13;
+                            continue;
+                        }
+                    }
+
+                    // Standard formatting & color codes
+                    net.minecraft.ChatFormatting fmt = net.minecraft.ChatFormatting.getByCode(Character.toLowerCase(next));
+                    if (fmt != null) {
+                        if (!buf.isEmpty()) {
+                            lineComp.append(Component.literal(buf.toString()).setStyle(currentStyle));
+                            buf.setLength(0);
+                        }
+                        if (fmt == net.minecraft.ChatFormatting.RESET) {
+                            currentStyle = net.minecraft.network.chat.Style.EMPTY;
+                        } else if (fmt.isColor()) {
+                            currentStyle = net.minecraft.network.chat.Style.EMPTY.withColor(fmt);
+                        } else {
+                            currentStyle = currentStyle.applyFormat(fmt);
+                        }
+                        i++;
+                        continue;
+                    }
+                }
+                buf.append(c);
+            }
+
+            if (!buf.isEmpty()) {
+                lineComp.append(Component.literal(buf.toString()).setStyle(currentStyle));
+            }
+            result.add(lineComp);
+        }
+        return result;
+    }
+
+    private String hexToLegacyCode(String hex) {
+        if (hex == null) return null;
+        return switch (hex.toUpperCase()) {
+            case "#000000" -> "&0";
+            case "#0000AA" -> "&1";
+            case "#00AA00" -> "&2";
+            case "#00AAAA" -> "&3";
+            case "#AA0000" -> "&4";
+            case "#AA00AA" -> "&5";
+            case "#FFAA00" -> "&6";
+            case "#AAAAAA" -> "&7";
+            case "#555555" -> "&8";
+            case "#5555FF" -> "&9";
+            case "#55FF55" -> "&a";
+            case "#55FFFF" -> "&b";
+            case "#FF5555" -> "&c";
+            case "#FF55FF" -> "&d";
+            case "#FFFF55" -> "&e";
+            case "#FFFFFF" -> "&f";
+            default -> null;
+        };
+    }
+
+    private void updateRawDataLore(List<Component> styledLines) {
+        try {
+            com.google.gson.JsonObject root = (draft.rawData != null && !draft.rawData.isBlank())
+                    ? com.google.gson.JsonParser.parseString(draft.rawData).getAsJsonObject()
+                    : new com.google.gson.JsonObject();
+            com.google.gson.JsonObject comps = root.has("components") && root.get("components").isJsonObject()
+                    ? root.getAsJsonObject("components")
+                    : new com.google.gson.JsonObject();
+
+            com.google.gson.JsonArray loreArray = new com.google.gson.JsonArray();
+            for (Component line : styledLines) {
+                net.minecraft.network.chat.ComponentSerialization.CODEC
+                        .encodeStart(com.mojang.serialization.JsonOps.INSTANCE, line)
+                        .result()
+                        .ifPresent(loreArray::add);
+            }
+            comps.add("minecraft:lore", loreArray);
+            root.add("components", comps);
+            draft.rawData = root.toString();
+        } catch (Exception ignored) {}
+    }
+
+    private void updateRawDataCustomName(String newName) {
+        if (draft.rawData == null || draft.rawData.isBlank()) return;
+        try {
+            com.google.gson.JsonObject root = com.google.gson.JsonParser.parseString(draft.rawData).getAsJsonObject();
+            if (root.has("components") && root.get("components").isJsonObject()) {
+                com.google.gson.JsonObject comps = root.getAsJsonObject("components");
+                net.minecraft.network.chat.ComponentSerialization.CODEC
+                        .encodeStart(com.mojang.serialization.JsonOps.INSTANCE, Component.literal(newName))
+                        .result()
+                        .ifPresent(json -> comps.add("minecraft:custom_name", json));
+                root.add("components", comps);
+                draft.rawData = root.toString();
+            }
+        } catch (Exception ignored) {}
+    }
+
     private List<Component> parseAndStyleLore(String rawDesc, String itemName) {
+        if (rawDesc != null && (rawDesc.contains("&") || rawDesc.contains("§"))) {
+            return parseEditableCodesToComponents(rawDesc);
+        }
         List<Component> result = new ArrayList<>();
         if (rawDesc == null || rawDesc.isBlank()) return result;
 
@@ -1117,37 +1597,23 @@ public class AdminUploadScreen extends Screen {
                 .replaceAll("(?i)</?p>", "\n")
                 .replaceAll("(?i)</?div>", "\n");
 
-        if (!normalized.contains("\n") && normalized.contains("=====")) {
-            normalized = normalized
-                    .replaceAll("(?<=[^\\s=])\\s+(====+)", "\n$1")
-                    .replaceAll("(====+)\\s+(?=[^\\s=])", "$1\n");
-        }
-
-        String[] lines = normalized.split("\n");
-        for (String raw : lines) {
-            String clean = raw.replaceAll("(?i)[§&][0-9a-fk-or]", "").trim();
+        for (String raw : normalized.split("\n")) {
+            String clean = raw.trim();
             if (clean.isEmpty()) continue;
 
             if (clean.matches("^[\\u2550\\u2500=\\-_*]{4,}$")) {
                 result.add(Component.literal("§8" + clean));
                 continue;
             }
-
             String lower = clean.toLowerCase();
-
             if (lower.contains("crate") && (lower.contains("blossom") || lower.contains("▶") || lower.contains("►"))) {
                 result.add(Component.literal("§7▶ §dBlossom §bCrate §7◀"));
-            } else if (lower.startsWith("season")) {
-                String stripped = clean.replaceAll("[❀*•]", "").trim();
-                result.add(Component.literal("§7" + stripped.replaceFirst("(?i)season\\s*(\\d+):?\\s*(.*)", "Season $1: §6❀ §e$2") + " §6❀"));
             } else if (lower.startsWith("rarity:")) {
                 String val = clean.substring(7).trim();
                 result.add(Component.literal("§7Rarity: " + getRarityColor(val) + val));
             } else if (lower.startsWith("win chance:")) {
                 String val = clean.substring(11).trim();
                 result.add(Component.literal("§6Win Chance: §e" + val));
-            } else if (raw.contains("&") || raw.contains("§")) {
-                result.add(Component.literal(raw.replace('&', '§')));
             } else {
                 result.add(Component.literal("§7" + clean));
             }
@@ -1169,9 +1635,6 @@ public class AdminUploadScreen extends Screen {
         };
     }
 
-    /**
-     * Updates in-memory client caches so that newly edited items appear immediately.
-     */
     private void updateLocalCache(int itemId) {
         if (draft.isCrateItem) {
             var existing = DatabaseManager.CRATE_ITEMS.get(String.valueOf(itemId));
@@ -1191,7 +1654,7 @@ public class AdminUploadScreen extends Screen {
                         existing.id(),
                         draft.itemName,
                         draft.itemHuman,
-                        existing.rawData(),
+                        draft.rawData,
                         existing.imageType(),
                         winPct,
                         draft.rarityHuman,
@@ -1215,7 +1678,7 @@ public class AdminUploadScreen extends Screen {
                         existing.id(),
                         draft.itemName,
                         draft.itemHuman,
-                        existing.rawData(),
+                        draft.rawData,
                         existing.imageType(),
                         null,
                         draft.rarityHuman,
@@ -1235,10 +1698,6 @@ public class AdminUploadScreen extends Screen {
         }
     }
 
-    /**
-     * Refreshes the database caches asynchronously before transitioning
-     * back to the admin item list screen so newly added or modified items appear immediately.
-     */
     private void refreshCacheAndNavigate() {
         if (draft.isCrateItem) {
             DatabaseManager.fetchCrates()
